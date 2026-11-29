@@ -10,35 +10,59 @@ namespace Scripts
         [SerializeField] private LineRenderer _webLine;
         [SerializeField] private Transform _cameraTransform;
 
-        [Header("Swing Parameters")]
-        [Tooltip("Длина паутины в момент выстрела")]
-        [SerializeField] private float _webLength = 25f;
-        [SerializeField] private float _minWebLength = 5f;
+        [Header("Web Length")]
+        [Tooltip("Длина паутины в момент выстрела (если 0 — берётся текущая дистанция)")]
+        [SerializeField] private float _webLength = 0f;
+        [SerializeField] private float _minWebLength = 2f;
         [SerializeField] private float _maxWebLength = 50f;
-        [Tooltip("Сила, толкающая игрока по направлению ввода")]
-        [SerializeField] private float _swingForce = 25f;
+
+        [Header("Constraint (Spring-Damper)")]
+        [Tooltip("Жёсткость натяжения. Больше — жёстче верёвка")]
+        [SerializeField] private float _springStiffness = 120f;
+        [Tooltip("Демпфирование радиальной скорости. Больше — меньше раскачки/осцилляций")]
+        [SerializeField] private float _springDamping = 12f;
+        [Tooltip("Максимальная сила натяжения (защита от взрыва физики)")]
+        [SerializeField] private float _maxTensionForce = 400f;
+        [Tooltip("Порог растяжения (м), ниже которого верёвка не тянет")]
+        [SerializeField] private float _slackTolerance = 0.05f;
+
+        [Header("Swing Control")]
+        [Tooltip("Сила, толкающая игрока по направлению ввода (касательная)")]
+        [SerializeField] private float _swingForce = 20f;
         [Tooltip("Сила буста (Пробел)")]
         [SerializeField] private float _boostForce = 15f;
         [SerializeField] private float _boostCooldown = 1.5f;
 
         [Header("Rotation")]
-        [SerializeField] private float _rotationSmooth = 5f;
+        [SerializeField] private float _rotationSmooth = 8f;
 
         [Header("Safety")]
         [SerializeField] private float _maxSpeed = 60f;
 
+        [Header("Ground Check")]
+        [SerializeField] private float _groundCheckDistance = 0.6f;
+        [SerializeField] private LayerMask _groundLayer = ~0;
+        [Tooltip("Нельзя прикрепиться, стоя на земле")]
+        [SerializeField] private bool _requireAirborne = true;
+
         private Rigidbody _rb;
-        private bool _isSwinging = false;
+        private Camera _camera;
+
+        private bool _isSwinging;
         private Vector3 _anchorPoint;
-        private float _boostTimer = 0f;
+        private float _activeWebLength;
+        private float _boostTimer;
+
+        private Vector2 _moveInput;
+        private bool _boostPressed;
 
         public bool IsSwinging => _isSwinging;
 
         private void Awake()
         {
             _rb = GetComponent<Rigidbody>();
-
             _rb.interpolation = RigidbodyInterpolation.Interpolate;
+            _camera = Camera.main;
 
             if (_webLine != null)
             {
@@ -48,10 +72,13 @@ namespace Scripts
 
         private void Update()
         {
-            if (Input.GetMouseButtonDown(0) && !_isSwinging)
+            _moveInput = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+            _boostPressed = Input.GetKeyDown(KeyCode.Space);
+
+            if (Input.GetMouseButtonDown(0) && !_isSwinging && CanAttach())
             {
                 Vector3 forward = GetShootCamera().forward;
-                Vector3? anchor = _anchorFinder.FindBestAnchorPoint(_rb.position, forward);
+                Vector3? anchor = _anchorFinder != null ? _anchorFinder.FindBestAnchorPoint(_rb.position, forward) : null;
 
                 if (anchor.HasValue)
                 {
@@ -64,14 +91,9 @@ namespace Scripts
                 Detach();
             }
 
-            if (Input.GetKeyDown(KeyCode.Space) && _isSwinging && _boostTimer <= 0f)
+            if (_boostPressed && _isSwinging && _boostTimer <= 0f)
             {
-                Vector3 boostDir = (_anchorPoint - _rb.position).normalized;
-                boostDir.y = Mathf.Max(boostDir.y, 0.2f);
-                _rb.AddForce(boostDir * _boostForce, ForceMode.VelocityChange);
-                _boostTimer = _boostCooldown;
-
-                Debug.Log("[Swing] Boost!");
+                ApplyBoost();
             }
 
             if (_boostTimer > 0f)
@@ -93,7 +115,7 @@ namespace Scripts
                 return;
             }
 
-            if (float.IsNaN(_anchorPoint.x) || float.IsNaN(_anchorPoint.y) || float.IsNaN(_anchorPoint.z))
+            if (!IsAnchorValid())
             {
                 Detach();
                 return;
@@ -102,25 +124,43 @@ namespace Scripts
             Vector3 toAnchor = _anchorPoint - _rb.position;
             float distance = toAnchor.magnitude;
 
-            if (distance > _webLength)
+            if (distance < 0.001f)
             {
-                Vector3 targetPos = _anchorPoint - toAnchor.normalized * _webLength;
-                _rb.MovePosition(targetPos);
+                Detach();
+                return;
+            }
 
-                Vector3 radialVelocity = Vector3.Dot(_rb.velocity, toAnchor.normalized) * toAnchor.normalized;
-                _rb.velocity -= radialVelocity;
+            Vector3 dirToAnchor = toAnchor / distance;
 
-                toAnchor = _anchorPoint - _rb.position;
-                distance = toAnchor.magnitude;
+            if (distance > _activeWebLength + _slackTolerance)
+            {
+                float stretch = distance - _activeWebLength;
+
+                float radialSpeed = Vector3.Dot(_rb.velocity, dirToAnchor);
+
+                float springForce = stretch * _springStiffness;
+                float dampingForce = radialSpeed * _springDamping;
+
+                float totalForce = Mathf.Clamp(springForce + dampingForce,  -_maxTensionForce, _maxTensionForce);
+
+                totalForce = Mathf.Max(0f, totalForce);
+
+                _rb.AddForce(dirToAnchor * totalForce, ForceMode.Force);
             }
 
             Transform cam = GetShootCamera();
-            Vector3 thrustDir = (cam.forward * Input.GetAxisRaw("Vertical") + cam.right * Input.GetAxisRaw("Horizontal")).normalized;
+            Vector3 thrustDir = cam.forward * _moveInput.y + cam.right * _moveInput.x;
             thrustDir.y = 0f;
 
             if (thrustDir.sqrMagnitude > 0.01f)
             {
-                _rb.AddForce(thrustDir * _swingForce, ForceMode.Acceleration);
+                Vector3 radial = Vector3.Dot(thrustDir, dirToAnchor) * dirToAnchor;
+                Vector3 tangential = thrustDir - radial;
+
+                if (tangential.sqrMagnitude > 0.01f)
+                {
+                    _rb.AddForce(tangential.normalized * _swingForce, ForceMode.Acceleration);
+                }
             }
 
             if (_rb.velocity.magnitude > _maxSpeed)
@@ -128,7 +168,7 @@ namespace Scripts
                 _rb.velocity = _rb.velocity.normalized * _maxSpeed;
             }
 
-            Vector3 desiredUp = Vector3.Slerp(Vector3.up, toAnchor.normalized, 0.3f).normalized;
+            Vector3 desiredUp = Vector3.Slerp(Vector3.up, dirToAnchor, 0.3f).normalized;
             Vector3 desiredHeading = Vector3.ProjectOnPlane(_rb.velocity, desiredUp);
 
             if (desiredHeading.sqrMagnitude < 1f && thrustDir.sqrMagnitude > 0.1f)
@@ -144,18 +184,63 @@ namespace Scripts
             }
         }
 
+        private void ApplyBoost()
+        {
+            Vector3 toAnchor = _anchorPoint - _rb.position;
+            if (toAnchor.sqrMagnitude < 0.01f)
+            {
+                return;
+            }
+
+            Vector3 boostDir = toAnchor.normalized;
+            boostDir.y = Mathf.Max(boostDir.y, 0.2f);
+
+            _rb.AddForce(boostDir * _boostForce, ForceMode.VelocityChange);
+            _boostTimer = _boostCooldown;
+
+            Debug.Log("[Swing] Boost!");
+        }
+
+        private bool CanAttach()
+        {
+            if (_requireAirborne && IsGrounded())
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private bool IsGrounded()
+        {
+            return Physics.Raycast(
+                transform.position,
+                Vector3.down,
+                _groundCheckDistance,
+                _groundLayer,
+                QueryTriggerInteraction.Ignore);
+        }
+
+        private bool IsAnchorValid()
+        {
+            if (float.IsNaN(_anchorPoint.x) || float.IsNaN(_anchorPoint.y) || float.IsNaN(_anchorPoint.z))
+            {
+                return false;
+            }
+
+            float distance = Vector3.Distance(_rb.position, _anchorPoint);
+            return distance < _maxWebLength * 1.5f;
+        }
+
         private Transform GetShootCamera()
         {
             if (_cameraTransform != null)
             {
                 return _cameraTransform;
             }
-
-            if (Camera.main != null)
+            if (_camera != null)
             {
-                return Camera.main.transform;
+                return _camera.transform;
             }
-
             return transform;
         }
 
@@ -169,24 +254,17 @@ namespace Scripts
             _anchorPoint = anchor;
             _isSwinging = true;
 
-            _webLength = Vector3.Distance(_rb.position, _anchorPoint);
+            float distance = Vector3.Distance(_rb.position, _anchorPoint);
 
-            if (_webLength < _minWebLength)
-            {
-                _webLength = _minWebLength;
-            }
-
-            if (_webLength > _maxWebLength)
-            {
-                _webLength = _maxWebLength;
-            }
+            _activeWebLength = _webLength > 0f ? _webLength : distance;
+            _activeWebLength = Mathf.Clamp(_activeWebLength, _minWebLength, _maxWebLength);
 
             if (_webLine != null)
             {
                 _webLine.enabled = true;
             }
 
-            Debug.Log($"[Swing] Attached. Length: {_webLength}");
+            Debug.Log($"[Swing] Attached. Length: {_activeWebLength:F1}, Distance: {distance:F1}");
         }
 
         public void Detach()
@@ -197,6 +275,19 @@ namespace Scripts
             {
                 _webLine.enabled = false;
             }
+        }
+
+
+        private void OnDrawGizmosSelected()
+        {
+            if (!_isSwinging)
+            {
+                return;
+            }
+
+            Gizmos.color = Color.cyan;
+            Gizmos.DrawWireSphere(_anchorPoint, _activeWebLength);
+            Gizmos.DrawLine(transform.position, _anchorPoint);
         }
     }
 }

@@ -56832,11 +56832,20 @@ MonoBehaviour:
   _webLength: 25
   _minWebLength: 5
   _maxWebLength: 50
+  _springStiffness: 120
+  _springDamping: 12
+  _maxTensionForce: 400
+  _slackTolerance: 0.05
   _swingForce: 25
   _boostForce: 15
   _boostCooldown: 1.5
   _rotationSmooth: 5
-  _maxSpeed: 60
+  _maxSpeed: 120
+  _groundCheckDistance: 0.6
+  _groundLayer:
+    serializedVersion: 2
+    m_Bits: 4294967295
+  _requireAirborne: 1
 --- !u!114 &782603586
 MonoBehaviour:
   m_ObjectHideFlags: 0
