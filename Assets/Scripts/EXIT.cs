@@ -6,7 +6,7 @@ public class EXIT : MonoBehaviour
 { 
     private void Update()
     {
-        if (Input.GetButtonDown(KeyCode.Escape))
+        if (Input.GetKeyDown(KeyCode.Escape))
         {
             Application.Quit();
         }
